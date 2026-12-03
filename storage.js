@@ -101,3 +101,35 @@ export function googleDriveStorage(env, fetcher = fetch) {
     },
   };
 }
+
+// In-memory mock fallback for local preview when Google Drive env vars are not configured
+export function memoryStorage() {
+  const files = new Map();
+  return {
+    async createId() {
+      return 'mem_' + crypto.randomUUID().replaceAll('-', '');
+    },
+    async put(id, body) {
+      const bytes = body instanceof ArrayBuffer
+        ? new Uint8Array(body)
+        : new Uint8Array(await new Response(body).arrayBuffer());
+      files.set(id, bytes);
+    },
+    async get(id) {
+      const bytes = files.get(id);
+      if (!bytes) return null;
+      return {
+        body: new ReadableStream({
+          start(controller) {
+            controller.enqueue(bytes);
+            controller.close();
+          },
+        }),
+        size: bytes.byteLength,
+      };
+    },
+    async delete(id) {
+      files.delete(id);
+    },
+  };
+}

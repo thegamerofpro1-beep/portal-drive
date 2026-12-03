@@ -1,15 +1,14 @@
 import {$,esc,I,state,canUpload,isAdmin,size,date,model,query,link,opts,levels,field,select,notice,closeModal,modal,error,api,send,refresh,values,bindForm,button,heading,mark,subjectCards} from './core.js';
 import {uploadPage} from './upload.js';
 import {adminPage,editFile} from './manage.js';
+import {mountResourceViewer} from './viewer.js';
 const main=$('#main');
 const defaultSubjects=['Sejarah','Pendidikan Moral','Pendidikan Islam','Geografi'].map((name,i)=>({id:i+1,name}));
 function header() {
  const user=state.data?.user;
  const route=location.hash.slice(1).split('?')[0]||(user?'home':'');
  const links=user?[['home','Papan Pemuka'],['library','Perpustakaan'],...(isAdmin()?[['admin','Pentadbiran']]:[])]:[['','Utama'],['subjects','Koleksi']];
- const tsLogo=state.brand.ts_logo
-   ? `<img class="tsimg" src="${esc(state.brand.ts_logo)}" alt="Logo TS25">`
-   : '<span class="ts" aria-label="Ruang logo TS25">TS<span>25</span></span>';
+ const tsLogo=`<img class="tsimg" src="${esc(state.brand.ts_logo||'/assets/aistudio/ts25-logo-png_10d0cae6.png')}" alt="Logo TS25">`;
  $('#header').innerHTML=`<div class="wrap mast">
    <div class="identity"><a class="brand" href="${user?'#home':'#'}">${mark()}<span><b>SMK Taman Rinting 2</b><small>Pusat Sumber Digital</small></span></a><span class="partner">${tsLogo}</span></div>
    <nav aria-label="Menu utama">${links.map(([k,t])=>`<a href="#${k}" ${route===k?'aria-current="page"':''}>${t}</a>`).join('')}<button class="navhelp" data-help>Bantuan</button></nav>
@@ -57,7 +56,7 @@ function profile(){const u=state.data.user;modal('Profil saya',`<form id="profil
 function search(q=''){return `<form class="search" id="search">${I('search')}<input aria-label="Cari bahan" name="q" placeholder="Cari bahan…" value="${esc(q)}" maxlength="200"><button>Cari</button></form>`;}
 function bindSearch(params={}){bindForm('#search',b=>{location.hash=link('library',{...params,q:b.q,page:1});});}
 const uploadLink=p=>canUpload()?`<a class="primary" href="${link('upload',p)}">${I('upload',17)} Muat Naik Bahan</a>`:'';
-function rows(list,trash=false){if(!list.length)return `<div class="empty">${I('folder-open',32)}<h3>${trash?'Tong sampah kosong':'Tiada bahan ditemui'}</h3><p>${trash?'Bahan yang dipadam akan dipaparkan di sini.':'Bahan yang sepadan akan dipaparkan di sini.'}</p></div>`;return `<div class="filelist">${list.map(f=>`<article class="fileitem"><span class="fileicon">${I('file-text',22)}</span><div class="fileinfo"><button class="filetitle" data-file="${esc(f.id)}">${esc(f.title)}</button><small>${esc(model('subjects',f.subject))} · ${esc(model('categories',f.category))} · ${esc(model('years',f.year))}</small><small>${esc(f.ext.toUpperCase())} · ${size(f.bytes)} · Dimuat naik ${date(f.created)}</small></div>${trash?`<button class="secondary" data-restore="${f.id}">Pulihkan</button>`:`<a class="download" aria-label="Muat turun ${esc(f.title)}" href="/api/files/${f.id}/download">${I('download',18)} <span>Muat Turun</span></a>`}</article>`).join('')}</div>`;}
+function rows(list,trash=false){if(!list.length)return `<div class="empty">${I('folder-open',32)}<h3>${trash?'Tong sampah kosong':'Tiada bahan ditemui'}</h3><p>${trash?'Bahan yang dipadam akan dipaparkan di sini.':'Bahan yang sepadan akan dipaparkan di sini.'}</p></div>`;return `<div class="filelist">${list.map(f=>`<article class="fileitem"><span class="fileicon">${I('file-text',22)}</span><div class="fileinfo"><button class="filetitle" data-file="${esc(f.id)}">${esc(f.title)}</button><small>${esc(model('subjects',f.subject))} · ${esc(model('categories',f.category))} · ${esc(model('years',f.year))}</small><small>${esc(f.ext.toUpperCase())} · ${size(f.bytes)} · Dimuat naik ${date(f.created)}</small></div>${trash?`<button class="secondary" data-restore="${f.id}">Pulihkan</button>`:`<a class="download" download="${esc(f.filename)}" aria-label="Muat turun ${esc(f.title)}" href="/api/files/${f.id}/download">${I('download',18)} <span>Muat Turun</span></a>`}</article>`).join('')}</div>`;}
 async function dashboard(ticket) {
  const d=state.data,recent=await api('/files');
  if(ticket!==state.version)return;
@@ -77,7 +76,7 @@ async function library(ticket){const p=query(),params=Object.fromEntries(p),d=st
  bindSearch(params);$('#filters').onchange=e=>{location.hash=link('library',{...params,[e.target.name]:e.target.value,page:1});};
 }
 export function pagination(r,params,route){return r.total>12?`<div class="pager">${r.page>1?`<a href="${link(route,{...params,page:r.page-1})}">← Sebelumnya</a>`:''} Halaman ${r.page} daripada ${Math.ceil(r.total/12)} ${r.page*12<r.total?`<a href="${link(route,{...params,page:r.page+1})}">Seterusnya →</a>`:''}</div>`:'';}
-export async function preview(id){const f=await api('/files/'+id);modal(f.title,`<div class="previewmeta"><p>${esc(model('subjects',f.subject))} › ${esc(model('years',f.year))} › ${esc(model('categories',f.category))}</p><p>${esc(f.filename)} · ${esc(f.ext.toUpperCase())} · ${size(f.bytes)} · Dimuat naik ${date(f.created)}</p>${f.form?'<p>Tingkatan '+esc(f.form)+'</p>':''}${f.topic?'<p>Topik · '+esc(f.topic)+'</p>':''}${f.description?'<p>'+esc(f.description)+'</p>':''}</div><div class="actions"><a class="primary" href="/api/files/${id}/download">${I('download',17)} Muat Turun</a>${isAdmin()?`<button class="secondary" data-edit="${id}">${I('pencil',16)} Urus bahan</button>`:''}</div>${f.ext==='pdf'?`<iframe title="Pratonton PDF" src="/api/files/${id}/preview"></iframe><a href="/api/files/${id}/preview" target="_blank" rel="noopener">Buka PDF dalam tab baharu ↗</a>`:'<p>Untuk membuka dokumen ini, muat turun fail.</p>'}`,true);}
+export async function preview(id){const f=await api('/files/'+id);modal(f.title,`<div class="previewmeta"><p>${esc(model('subjects',f.subject))} › ${esc(model('years',f.year))} › ${esc(model('categories',f.category))}</p><p>${esc(f.filename)} · ${esc(f.ext.toUpperCase())} · ${size(f.bytes)} · Dimuat naik ${date(f.created)}</p>${f.form?'<p>Tingkatan '+esc(f.form)+'</p>':''}${f.topic?'<p>Topik · '+esc(f.topic)+'</p>':''}${f.description?'<p>'+esc(f.description)+'</p>':''}</div><div class="actions"><a class="primary" download="${esc(f.filename)}" href="/api/files/${id}/download">${I('download',17)} Muat Turun</a>${isAdmin()?`<button class="secondary" data-edit="${id}">${I('pencil',16)} Urus bahan</button>`:''}</div><div id="resource-viewer" class="viewer"></div>`,true);mountResourceViewer($('#resource-viewer'),f,$('#modal'));}
 export async function render(){const ticket=++state.version;closeModal();header();const route=location.hash.slice(1).split('?')[0];try{
  if(!state.data){login();return;}
  if(route==='library')await library(ticket);else if(route==='upload'&&canUpload())uploadPage();else if(route==='admin'&&isAdmin())await adminPage(ticket);else await dashboard(ticket);

@@ -1,14 +1,20 @@
 import app from '../worker.js';
 import { postgresDatabase, supabasePool } from '../database.js';
-import { googleDriveStorage } from '../storage.js';
+import { googleDriveStorage, memoryStorage } from '../storage.js';
 
 let services;
 export default {
   async fetch(request) {
     try {
+      const hasDrive = Boolean(
+        process.env.GOOGLE_DRIVE_CLIENT_ID &&
+        process.env.GOOGLE_DRIVE_CLIENT_SECRET &&
+        process.env.GOOGLE_DRIVE_REFRESH_TOKEN &&
+        process.env.GOOGLE_DRIVE_FOLDER_ID,
+      );
       services ??= {
         DB: postgresDatabase(supabasePool(process.env.SUPABASE_DATABASE_URL)),
-        FILES: googleDriveStorage(process.env),
+        FILES: hasDrive ? googleDriveStorage(process.env) : memoryStorage(),
       };
       const url = new URL(request.url);
       if (url.pathname === '/api/portal') {

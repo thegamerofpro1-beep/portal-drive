@@ -19,14 +19,14 @@ export function notice(message){const el=$('#notice');el.textContent=message;el.
 export function closeModal(){const m=$('#modal');if(m.open)m.close();m.innerHTML='';}
 export function modal(title,html,wide=false){const m=$('#modal');m.className=wide?'wide':'';m.innerHTML=`<div class="dialoghead"><h2 id="dialog-title">${esc(title)}</h2><button class="iconbtn" data-close aria-label="Tutup">${I('x')}</button></div><div class="dialogbody">${html}<p class="error" id="dialog-error" role="alert"></p></div>`;if(!m.open)m.showModal();m.querySelector('[data-close]').onclick=closeModal;}
 export function error(msg){const el=$('#modal[open] #dialog-error')||$('#form-error');if(el)el.textContent=msg;else notice(msg);}
-export async function api(path,options={}){const r=await fetch('/api'+path,{cache:'no-store',...options});const d=await r.json();if(!r.ok){if(r.status===401&&state.data){state.data=null;closeModal();location.hash='';window.dispatchEvent(new Event('portal:refresh'));}throw Object.assign(new Error(d.error||'Permintaan gagal.'),{status:r.status});}return d;}
+export async function api(path,options={}){const r=await fetch('/api'+path,{cache:'no-store',...options});const text=await r.text();let d;try{d=JSON.parse(text);}catch{throw Object.assign(new Error(r.ok?'Respons pelayan tidak sah.':'Pelayan tidak tersedia ('+r.status+'). Sila cuba semula.'),{status:r.status});}if(!r.ok){if(r.status===401&&state.data){state.data=null;closeModal();location.hash='';window.dispatchEvent(new Event('portal:refresh'));}throw Object.assign(new Error(d.error||'Permintaan gagal.'),{status:r.status});}return d;}
 export const send=(path,data,method='POST')=>api(path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
 export async function refresh(){state.data=await api('/state');}
 export const values=form=>Object.fromEntries(new FormData(form));
 export function bindForm(selector,fn){const form=$(selector);form.onsubmit=async e=>{e.preventDefault();const btn=e.submitter;if(btn)btn.disabled=true;try{await fn(values(form),form);}catch(e){error(e.message);}finally{if(btn)btn.disabled=false;}};}
 export const button=(text,icon='arrow-right')=>`<button class="primary">${esc(text)} ${I(icon,17)}</button>`;
 export const heading=(title,sub='',action='')=>`<div class="pagehead"><div><h1>${esc(title)}</h1>${sub?`<p>${esc(sub)}</p>`:''}</div>${action}</div>`;
-export function mark(){return state.brand.school_logo?`<img class="brandlogo" src="${esc(state.brand.school_logo)}" alt="Logo sekolah">`:`<span class="mark">${I('book-open',26)}</span>`;}
+export function mark(){return `<img class="brandlogo" src="${esc(state.brand.school_logo||'/assets/aistudio/images_9c6f238e.jpg')}" alt="Logo SMK Taman Rinting 2">`;}
 export function subjectCards(items,guest=false) {
  const cards=items.map(s=>{
    const cover=Number(s.id)>=1&&Number(s.id)<=4?'c'+(s.id-1):'custom-cover';
