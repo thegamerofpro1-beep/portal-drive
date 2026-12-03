@@ -102,7 +102,160 @@ export function googleDriveStorage(env, fetcher = fetch) {
   };
 }
 
-// In-memory mock fallback for local preview when Google Drive env vars are not configured
+export async function ensureDriveFolder(accessToken, fetcher = fetch) {
+  if (!accessToken || typeof accessToken !== 'string') {
+    throw Object.assign(new Error('Sila sambungkan akaun Google Drive terlebih dahulu.'), {
+      status: 401,
+      code: 'drive_auth_required',
+      driveAuthRequired: true,
+    });
+  }
+
+  const headers = { Authorization: 'Bearer ' + accessToken };
+  const query = "mimeType='application/vnd.google-apps.folder' and appProperties has { key='portal' and value='pusat-sumber-digital' } and trashed=false";
+  const searchRes = await fetcher(
+    `${driveApi}/files?q=${encodeURIComponent(query)}&fields=files(id,name)&pageSize=1&spaces=drive`,
+    { headers, signal: AbortSignal.timeout(15000) },
+  );
+
+  if (searchRes.status === 401 || searchRes.status === 403) {
+    await searchRes.body?.cancel();
+    throw Object.assign(new Error('Akses Google Drive tamat tempoh atau tidak dibenarkan. Sila sambung semula Google Drive.'), {
+      status: 401,
+      code: 'drive_auth_required',
+      driveAuthRequired: true,
+    });
+  }
+  if (!searchRes.ok) {
+    await searchRes.body?.cancel();
+    throw Object.assign(new Error('Gagal menyemak folder Google Drive.'), { status: 502, code: 'drive_' + searchRes.status });
+  }
+
+  const found = await searchRes.json();
+  if (found.files?.[0]?.id && validId(found.files[0].id)) {
+    return { id: found.files[0].id, name: found.files[0].name || 'Pusat Sumber Sains Sosial' };
+  }
+
+  const createRes = await fetcher(`${driveApi}/files?fields=id,name`, {
+    method: 'POST',
+    headers: { ...headers, 'Content-Type': 'application/json; charset=UTF-8' },
+    body: JSON.stringify({
+      name: 'Pusat Sumber Sains Sosial',
+      mimeType: folderMime,
+      appProperties: { portal: 'pusat-sumber-digital' },
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (createRes.status === 401 || createRes.status === 403) {
+    await createRes.body?.cancel();
+    throw Object.assign(new Error('Akses Google Drive tamat tempoh atau tidak dibenarkan. Sila sambung semula Google Drive.'), {
+      status: 401,
+      code: 'drive_auth_required',
+      driveAuthRequired: true,
+    });
+  }
+  if (!createRes.ok) {
+    await createRes.body?.cancel();
+    throw Object.assign(new Error('Gagal mencipta folder Google Drive.'), { status: 502, code: 'drive_' + createRes.status });
+  }
+
+  const created = await createRes.json();
+  if (!validId(created?.id)) {
+    throw Object.assign(new Error('Google Drive tidak memulangkan ID folder yang sah.'), { status: 502 });
+  }
+  return { id: created.id, name: created.name || 'Pusat Sumber Sains Sosial' };
+}
+
+export function bearerDriveStorage(accessToken, folderId, fetcher = fetch) {
+  if (!accessToken || typeof accessToken !== 'string') {
+    throw Object.assign(new Error('Sila sambungkan akaun Google Drive terlebih dahulu.'), {
+      status: 401,
+      code: 'drive_auth_required',
+      driveAuthRequired: true,
+    });
+  }
+  if (!validId(folderId)) {
+    throw Object.assign(new Error('ID folder Google Drive tidak sah.'), { status: 500 });
+  }
+
+  const filePath = id => {
+    if (!validId(id)) throw new Error('ID fail Google Drive tidak sah.');
+    return '/files/' + encodeURIComponent(id);
+  };
+
+  async function request(path, { upload = false, allowMissing = false, ...options } = {}) {
+    const response = await fetcher((upload ? uploadApi : driveApi) + path, {
+      ...options,
+      headers: { ...options.headers, Authorization: 'Bearer ' + accessToken },
+    });
+    if (response.status === 401 || response.status === 403) {
+      await response.body?.cancel();
+      throw Object.assign(new Error('Sesi Google Drive tamat tempoh atau tiada kebenaran. Sila sambung semula dengan Google.'), {
+        status: 401,
+        code: 'drive_auth_required',
+        driveAuthRequired: true,
+      });
+    }
+    if (allowMissing && response.status === 404) {
+      await response.body?.cancel();
+      return null;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Object.assign(new Error('Operasi storan Google Drive gagal (HTTP ' + response.status + ').'), {
+        status: 502,
+        code: 'drive_' + response.status,
+      });
+    }
+    return response;
+  }
+
+  return {
+    async createId() {
+      const response = await request('/files/generateIds?count=1&space=drive');
+      const { ids } = await response.json();
+      if (!validId(ids?.[0])) throw new Error('Google Drive tidak memberikan ID fail.');
+      return ids[0];
+    },
+    async put(id, body, name) {
+      const boundary = 'portal-' + crypto.randomUUID();
+      const metadata = JSON.stringify({
+        id,
+        name,
+        parents: [folderId],
+        appProperties: { portal: 'pusat-sumber-digital' },
+      });
+      const multipart = new Blob([
+        '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',
+        metadata,
+        '\r\n--' + boundary + '\r\nContent-Type: application/octet-stream\r\n\r\n',
+        body,
+        '\r\n--' + boundary + '--\r\n',
+      ]);
+      const response = await request('/files?uploadType=multipart&fields=id', {
+        upload: true,
+        method: 'POST',
+        body: multipart,
+        headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
+      });
+      const result = await response.json();
+      if (result.id !== id) throw new Error('ID fail Google Drive tidak sepadan.');
+    },
+    async get(id) {
+      const response = await request(filePath(id) + '?alt=media', { allowMissing: true });
+      if (!response) return null;
+      const bytes = response.headers.get('Content-Length');
+      return { body: response.body, size: bytes === null ? undefined : Number(bytes) };
+    },
+    async delete(id) {
+      const response = await request(filePath(id), { method: 'DELETE', allowMissing: true });
+      await response?.body?.cancel();
+    },
+  };
+}
+
+// In-memory fallback for legacy preview objects (prefixed with mem_)
 export function memoryStorage() {
   const files = new Map();
   return {

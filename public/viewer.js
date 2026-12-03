@@ -1,4 +1,5 @@
 import { esc } from './core.js';
+import { driveAuthHeaders, clearDriveToken, googleSignInButtonHtml, isDriveReady } from './drive-auth.js';
 
 const scriptCache = new Map();
 let pdfjsPromise;
@@ -428,7 +429,9 @@ async function renderPptx(container, buffer, dialog, cleanups) {
 
 export async function mountResourceViewer(container, file, dialog) {
   const cleanups = [];
+  let closed = false;
   const cleanup = () => {
+    closed = true;
     while (cleanups.length) {
       try { cleanups.pop()(); } catch {}
     }
@@ -436,33 +439,56 @@ export async function mountResourceViewer(container, file, dialog) {
   };
   dialog.addEventListener('close', cleanup, { once: true });
 
-  container.innerHTML = '<div class="viewer-loading">Memuatkan pratonton dokumen…</div>';
-  try {
-    const res = await fetch('/api/files/' + encodeURIComponent(file.id) + '/download', { cache: 'no-store' });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.error || `Gagal memuatkan dokumen (HTTP ${res.status}).`);
-    }
-    const buffer = await res.arrayBuffer();
-    if (!dialog.open || !document.contains(container)) {
-      cleanup();
-      return;
-    }
+  async function loadDocument() {
+    if (closed || !dialog.open || !document.contains(container)) return;
+    container.innerHTML = '<div class="viewer-loading">Memuatkan pratonton dokumen…</div>';
+    try {
+      const res = await fetch('/api/files/' + encodeURIComponent(file.id) + '/download', {
+        cache: 'no-store',
+        headers: driveAuthHeaders(),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        if (err.driveAuthRequired) {
+          clearDriveToken();
+          if (document.contains(container)) {
+            container.innerHTML = `<div class="viewer-auth"><p>${esc(err.error || 'Sila sambungkan Google Drive untuk melihat dokumen ini.')}</p>${googleSignInButtonHtml('Sign in with Google')}</div>`;
+            const onDriveReady = () => {
+              if (!closed && isDriveReady()) {
+                window.removeEventListener('drive:changed', onDriveReady);
+                loadDocument();
+              }
+            };
+            window.addEventListener('drive:changed', onDriveReady);
+            cleanups.push(() => window.removeEventListener('drive:changed', onDriveReady));
+          }
+          return;
+        }
+        throw new Error(err.error || `Gagal memuatkan dokumen (HTTP ${res.status}).`);
+      }
+      const buffer = await res.arrayBuffer();
+      if (closed || !dialog.open || !document.contains(container)) {
+        cleanup();
+        return;
+      }
 
-    if (file.ext === 'pdf') {
-      await renderPdf(container, buffer, dialog, cleanups);
-    } else if (file.ext === 'docx') {
-      await renderDocx(container, buffer, dialog);
-    } else if (file.ext === 'xlsx') {
-      await renderXlsx(container, buffer, dialog);
-    } else if (file.ext === 'pptx') {
-      await renderPptx(container, buffer, dialog, cleanups);
-    } else {
-      container.innerHTML = '<p class="viewer-empty">Format fail ini tidak menyokong pratonton terus. Sila muat turun fail.</p>';
-    }
-  } catch (error) {
-    if (document.contains(container)) {
-      container.innerHTML = `<p class="error">${esc(error.message || 'Gagal memaparkan dokumen.')}</p>`;
+      if (file.ext === 'pdf') {
+        await renderPdf(container, buffer, dialog, cleanups);
+      } else if (file.ext === 'docx') {
+        await renderDocx(container, buffer, dialog);
+      } else if (file.ext === 'xlsx') {
+        await renderXlsx(container, buffer, dialog);
+      } else if (file.ext === 'pptx') {
+        await renderPptx(container, buffer, dialog, cleanups);
+      } else {
+        container.innerHTML = '<p class="viewer-empty">Format fail ini tidak menyokong pratonton terus. Sila muat turun fail.</p>';
+      }
+    } catch (error) {
+      if (document.contains(container)) {
+        container.innerHTML = `<p class="error">${esc(error.message || 'Gagal memaparkan dokumen.')}</p>`;
+      }
     }
   }
+
+  await loadDocument();
 }

@@ -9,12 +9,13 @@
     "dev": "node server.js",
     "start": "node server.js",
     "build": "node --check server.js && node --check worker.js && node --check database.js && node --check storage.js && node --check api/portal.js",
-    "lint": "node --check server.js && node --check worker.js && node --check database.js && node --check storage.js && node --check api/portal.js && node --check public/core.js && node --check public/app.js && node --check public/upload.js && node --check public/manage.js && node --check public/viewer.js",
+    "lint": "node --check server.js && node --check worker.js && node --check database.js && node --check storage.js && node --check api/portal.js && node --check public/drive-auth.js && node --check public/core.js && node --check public/app.js && node --check public/upload.js && node --check public/manage.js && node --check public/viewer.js",
     "setup": "node scripts/setup.mjs",
     "drive:connect": "node scripts/connect-drive.mjs"
   },
   "dependencies": {
     "dompurify": "^3.5.1",
+    "firebase": "^13.4.0",
     "jszip": "^3.10.2",
     "mammoth": "^1.13.0",
     "pdfjs-dist": "^6.5.438",

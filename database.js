@@ -49,16 +49,64 @@ export function postgresDatabase(pool) {
   };
 }
 
-export function supabasePool(connectionString) {
+export function parseSupabaseConfig(connectionString, { stripPasswordBrackets = false } = {}) {
   if (!connectionString) throw new Error('SUPABASE_DATABASE_URL diperlukan.');
-  const url = new URL(connectionString);
-  for (const key of [...url.searchParams.keys()]) {
-    if (/^ssl|^uselibpqcompat$/i.test(key)) url.searchParams.delete(key);
+  const trimmed = String(connectionString).trim().replace(/^(['"])(.*)\1$/, '$2').trim();
+  const safeDecode = value => {
+    try { return decodeURIComponent(value); } catch { return value; }
+  };
+
+  let url;
+  try {
+    url = new URL(trimmed);
+    if (!url.hostname) throw new Error('Host pangkalan data tiada.');
+  } catch {
+    const schemeMatch = trimmed.match(/^(postgres(?:ql)?):\/\/(.*)$/i);
+    if (!schemeMatch) throw new Error('Format SUPABASE_DATABASE_URL tidak sah.');
+    const rest = schemeMatch[2];
+    const qIdx = rest.indexOf('?');
+    const beforeQuery = qIdx === -1 ? rest : rest.slice(0, qIdx);
+    const query = qIdx === -1 ? '' : rest.slice(qIdx);
+    const atIdx = beforeQuery.lastIndexOf('@');
+    if (atIdx === -1) throw new Error('Format SUPABASE_DATABASE_URL tidak sah.');
+    const userinfo = beforeQuery.slice(0, atIdx);
+    const hostAndPath = beforeQuery.slice(atIdx + 1);
+    const colonIdx = userinfo.indexOf(':');
+    const rawUser = colonIdx === -1 ? userinfo : userinfo.slice(0, colonIdx);
+    const rawPass = colonIdx === -1 ? '' : userinfo.slice(colonIdx + 1);
+    url = new URL(`${schemeMatch[1]}://${hostAndPath}${query}`);
+    url.username = safeDecode(rawUser);
+    url.password = safeDecode(rawPass);
   }
+
+  let password = safeDecode(url.password);
+  const hasBracketedPassword = password.length > 2 && password.startsWith('[') && password.endsWith(']');
+  if (stripPasswordBrackets && hasBracketedPassword) {
+    password = password.slice(1, -1);
+  }
+
   const ca = process.env.SUPABASE_CA_CERT;
   const ssl = ca ? { ca, rejectUnauthorized: true } : { rejectUnauthorized: false };
-  const pool = new pg.Pool({ connectionString: url.href, ssl, max: 4, connectionTimeoutMillis: 10000, idleTimeoutMillis: 10000 });
-  pool.on('error', error => console.error('[DB] Pool error:', error.code || error.name));
+  return {
+    hasBracketedPassword,
+    config: {
+      host: url.hostname,
+      port: Number(url.port) || 5432,
+      database: safeDecode(url.pathname.replace(/^\/+/, '')) || 'postgres',
+      user: safeDecode(url.username) || 'postgres',
+      password,
+      ssl,
+      max: 4,
+      connectionTimeoutMillis: 10000,
+      idleTimeoutMillis: 10000,
+    },
+  };
+}
+
+export function supabasePool(connectionString, options = {}) {
+  const { config } = parseSupabaseConfig(connectionString, options);
+  const pool = new pg.Pool(config);
+  pool.on('error', error => console.log('[DB] Pool error:', error.code || error.name));
   return pool;
 }
 

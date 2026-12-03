@@ -1,16 +1,19 @@
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import app from './worker.js';
-import { ensureSchema, memoryDatabase, postgresDatabase, supabasePool } from './database.js';
-import { memoryStorage } from './storage.js';
+import { ensureSchema, memoryDatabase, parseSupabaseConfig, postgresDatabase, supabasePool } from './database.js';
+import { bearerDriveStorage, ensureDriveFolder, googleDriveStorage, memoryStorage } from './storage.js';
 
 const port = Number(process.env.PORT) || 3000;
 const host = '0.0.0.0';
-const publicDir = resolve(fileURLToPath(new URL('./public', import.meta.url)));
-const nodeModulesDir = resolve(fileURLToPath(new URL('./node_modules', import.meta.url)));
+const rootDir = resolve(fileURLToPath(new URL('.', import.meta.url)));
+const publicDir = resolve(rootDir, 'public');
+const nodeModulesDir = resolve(rootDir, 'node_modules');
+const firebaseConfigPath = resolve(rootDir, 'firebase-applet-config.json');
 
 const mimeTypes = {
   '.html': 'text/html; charset=utf-8',
@@ -37,6 +40,7 @@ const vendorFiles = {
   '/vendor/purify.es.mjs': resolve(nodeModulesDir, 'dompurify/dist/purify.es.mjs'),
   '/vendor/mammoth.browser.min.js': resolve(nodeModulesDir, 'mammoth/mammoth.browser.min.js'),
   '/vendor/jszip.min.js': resolve(nodeModulesDir, 'jszip/dist/jszip.min.js'),
+  '/vendor/firebase-app.js': resolve(nodeModulesDir, 'firebase/firebase-app.js'),
 };
 
 const vendorDirs = {
@@ -44,28 +48,147 @@ const vendorDirs = {
   '/vendor/standard_fonts/': resolve(nodeModulesDir, 'pdfjs-dist/standard_fonts'),
 };
 
+let cachedFirebaseAuthBundle = null;
+let cachedFirebaseConfig = null;
+
+const hasServerDriveEnv = Boolean(
+  process.env.GOOGLE_DRIVE_CLIENT_ID &&
+  process.env.GOOGLE_DRIVE_CLIENT_SECRET &&
+  process.env.GOOGLE_DRIVE_REFRESH_TOKEN &&
+  process.env.GOOGLE_DRIVE_FOLDER_ID,
+);
+
+const legacyMemoryStorage = memoryStorage();
+const serverDriveStorage = hasServerDriveEnv ? googleDriveStorage(process.env) : null;
+const driveFolderCache = new Map();
+
 const services = {
   DB: memoryDatabase(),
-  FILES: memoryStorage(),
+  FILES: serverDriveStorage || legacyMemoryStorage,
 };
 
-let dbReady = Promise.resolve();
+async function initDatabase() {
+  const conn = process.env.SUPABASE_DATABASE_URL;
+  if (!conn) {
+    console.log('[DB] SUPABASE_DATABASE_URL not set — using in-memory database (demo admin: pentadbir / pentadbir1234)');
+    return;
+  }
 
-if (process.env.SUPABASE_DATABASE_URL) {
-  const pool = supabasePool(process.env.SUPABASE_DATABASE_URL);
-  dbReady = ensureSchema(pool)
-    .then(() => {
+  let parsed;
+  try {
+    parsed = parseSupabaseConfig(conn);
+  } catch (error) {
+    console.log(`[DB] Invalid SUPABASE_DATABASE_URL (${error.message}) — using in-memory database (demo admin: pentadbir / pentadbir1234)`);
+    return;
+  }
+
+  const attempts = parsed.hasBracketedPassword ? [false, true] : [false];
+  let lastError;
+  for (const stripPasswordBrackets of attempts) {
+    const pool = supabasePool(conn, { stripPasswordBrackets });
+    try {
+      await ensureSchema(pool);
       services.DB = postgresDatabase(pool);
       console.log('[DB] Connected to PostgreSQL via SUPABASE_DATABASE_URL.');
-    })
-    .catch(error => {
-      console.warn(
-        `[DB] SUPABASE_DATABASE_URL unavailable (${error.code || error.name}: ${error.message}) — falling back to in-memory database (demo admin: pentadbir / pentadbir1234)`,
-      );
-      pool.end().catch(() => {});
-    });
-} else {
-  console.warn('[AI Studio] SUPABASE_DATABASE_URL not set — using in-memory database (demo admin: pentadbir / pentadbir1234)');
+      return;
+    } catch (error) {
+      lastError = error;
+      await pool.end().catch(() => {});
+      if (error.code !== '28P01') break;
+    }
+  }
+
+  console.log(
+    `[DB] Using in-memory database (demo admin: pentadbir / pentadbir1234) because SUPABASE_DATABASE_URL failed (${lastError?.code || lastError?.name || 'error'}).`,
+  );
+}
+
+const dbReady = initDatabase();
+
+function tokenKey(token) {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function extractBearerToken(req) {
+  const raw = String(req.headers.authorization || '').trim();
+  const match = raw.match(/^Bearer\s+([^\s]+)$/i);
+  return match ? match[1] : null;
+}
+
+async function getOrEnsureDriveFolder(accessToken) {
+  const key = tokenKey(accessToken);
+  const now = Date.now();
+  const cached = driveFolderCache.get(key);
+  if (cached && cached.expires > now) {
+    return cached.folder;
+  }
+  const folder = await ensureDriveFolder(accessToken);
+  if (driveFolderCache.size > 100) {
+    for (const [k, v] of driveFolderCache.entries()) {
+      if (v.expires <= now) driveFolderCache.delete(k);
+    }
+  }
+  driveFolderCache.set(key, { folder, expires: now + 30 * 60 * 1000 });
+  return folder;
+}
+
+function createRequestEnv(req) {
+  const accessToken = extractBearerToken(req);
+  let driveAuthError = null;
+
+  async function resolveDriveStorage() {
+    if (serverDriveStorage) return serverDriveStorage;
+    if (!accessToken) {
+      const msg = 'Sila sambungkan akaun Google Drive terlebih dahulu untuk menggunakan storan fail.';
+      driveAuthError = msg;
+      throw Object.assign(new Error(msg), { status: 401, code: 'drive_auth_required', driveAuthRequired: true });
+    }
+    try {
+      const folder = await getOrEnsureDriveFolder(accessToken);
+      return bearerDriveStorage(accessToken, folder.id);
+    } catch (error) {
+      if (error.driveAuthRequired || error.code === 'drive_auth_required') {
+        driveFolderCache.delete(tokenKey(accessToken));
+        driveAuthError = error.message;
+      }
+      throw error;
+    }
+  }
+
+  async function runDrive(action) {
+    const drive = await resolveDriveStorage();
+    try {
+      return await action(drive);
+    } catch (error) {
+      if (error.driveAuthRequired || error.code === 'drive_auth_required') {
+        if (accessToken) driveFolderCache.delete(tokenKey(accessToken));
+        driveAuthError = error.message;
+      }
+      throw error;
+    }
+  }
+
+  const FILES = {
+    async createId() {
+      return runDrive(drive => drive.createId());
+    },
+    async put(id, body, name) {
+      return runDrive(drive => drive.put(id, body, name));
+    },
+    async get(id) {
+      if (String(id).startsWith('mem_')) return legacyMemoryStorage.get(id);
+      return runDrive(drive => drive.get(id));
+    },
+    async delete(id) {
+      if (String(id).startsWith('mem_')) return legacyMemoryStorage.delete(id);
+      return runDrive(drive => drive.delete(id));
+    },
+  };
+
+  return {
+    env: { DB: services.DB, FILES },
+    getDriveAuthError: () => driveAuthError,
+  };
 }
 
 async function sendFile(filePath, method, res, cacheControl) {
@@ -88,6 +211,26 @@ async function sendFile(filePath, method, res, cacheControl) {
 }
 
 async function serveVendor(pathname, method, res) {
+  if (pathname === '/vendor/firebase-auth.js') {
+    if (!cachedFirebaseAuthBundle) {
+      const raw = await readFile(resolve(nodeModulesDir, 'firebase/firebase-auth.js'), 'utf8');
+      const rewritten = raw.replace(
+        /https:\/\/www\.gstatic\.com\/firebasejs\/[^/"']+\/firebase-app\.js/g,
+        '/vendor/firebase-app.js',
+      );
+      cachedFirebaseAuthBundle = Buffer.from(rewritten, 'utf8');
+    }
+    const headers = {
+      'Content-Type': 'text/javascript; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'same-origin',
+      'Cache-Control': 'public, max-age=86400',
+      'Content-Length': String(cachedFirebaseAuthBundle.byteLength),
+    };
+    res.writeHead(200, headers).end(method === 'HEAD' ? undefined : cachedFirebaseAuthBundle);
+    return true;
+  }
+
   if (Object.hasOwn(vendorFiles, pathname)) {
     await sendFile(vendorFiles[pathname], method, res, 'public, max-age=86400');
     return true;
@@ -188,9 +331,9 @@ function sendJson(res, status, data) {
   }).end(payload);
 }
 
-async function authenticateUploader(req, url) {
+async function authenticatePortalUser(req, url, requirePublisher = false) {
   const origin = req.headers.origin;
-  if ((origin && origin !== url.origin) || req.headers['sec-fetch-site'] === 'cross-site') {
+  if (req.method !== 'GET' && ((origin && origin !== url.origin) || req.headers['sec-fetch-site'] === 'cross-site')) {
     throw Object.assign(new Error('Asal permintaan tidak dibenarkan.'), { status: 403 });
   }
   const cookie = req.headers.cookie || '';
@@ -204,7 +347,7 @@ async function authenticateUploader(req, url) {
     throw Object.assign(new Error(err.error || 'Sila log masuk untuk meneruskan.'), { status: stateRes.status });
   }
   const data = await stateRes.json();
-  if (!['Pentadbir', 'GKMP'].includes(data.user?.role)) {
+  if (requirePublisher && !['Pentadbir', 'GKMP'].includes(data.user?.role)) {
     throw Object.assign(new Error('Akaun ini mempunyai akses baca sahaja.'), { status: 403 });
   }
   return data.user;
@@ -220,7 +363,7 @@ async function handleChunkedUpload(req, res, url, proto) {
 
   let user;
   try {
-    user = await authenticateUploader(req, url);
+    user = await authenticatePortalUser(req, url, true);
   } catch (error) {
     await readBody(req, maxChunkBytes).catch(() => {});
     sendJson(res, error.status || 401, { error: error.message });
@@ -229,6 +372,13 @@ async function handleChunkedUpload(req, res, url, proto) {
 
   if (url.pathname === '/api/upload-chunks/init') {
     await readBody(req, 16_384).catch(() => {});
+    if (!hasServerDriveEnv && !extractBearerToken(req)) {
+      sendJson(res, 401, {
+        error: 'Sila sambungkan akaun Google Drive terlebih dahulu sebelum memuat naik bahan.',
+        driveAuthRequired: true,
+      });
+      return;
+    }
     if (uploadSessions.size >= 32) {
       sendJson(res, 429, { error: 'Terlalu banyak muat naik serentak. Cuba sebentar lagi.' });
       return;
@@ -295,9 +445,16 @@ async function handleChunkedUpload(req, res, url, proto) {
   if (req.headers.cookie) headers.set('Cookie', String(req.headers.cookie));
   if (req.headers.origin) headers.set('Origin', String(req.headers.origin));
   if (req.headers['sec-fetch-site']) headers.set('Sec-Fetch-Site', String(req.headers['sec-fetch-site']));
+  if (req.headers.authorization) headers.set('Authorization', String(req.headers.authorization));
 
+  const { env: reqEnv, getDriveAuthError } = createRequestEnv(req);
   const webRequest = new Request(new URL('/api/files', url), { method: 'POST', headers, body: fd });
-  const webResponse = await app.fetch(webRequest, services);
+  const webResponse = await app.fetch(webRequest, reqEnv);
+  const driveErr = getDriveAuthError();
+  if (driveErr) {
+    sendJson(res, 401, { error: driveErr, driveAuthRequired: true });
+    return;
+  }
   await writeWebResponse(req, res, url, proto, webResponse);
 }
 
@@ -329,7 +486,7 @@ async function writeWebResponse(req, res, url, proto, webResponse) {
     return;
   }
 
-  const isBinaryDownload = url.pathname.endsWith('/download') || url.pathname.endsWith('/preview');
+  const isBinaryDownload = webResponse.ok && (url.pathname.endsWith('/download') || url.pathname.endsWith('/preview'));
   if (isBinaryDownload) {
     res.writeHead(webResponse.status, responseHeaders);
     const stream = Readable.fromWeb(webResponse.body);
@@ -345,6 +502,73 @@ async function writeWebResponse(req, res, url, proto, webResponse) {
 
 async function handleApi(req, res, url, proto) {
   await dbReady;
+
+  if (req.method === 'GET' && url.pathname === '/api/firebase-config') {
+    try {
+      if (!cachedFirebaseConfig) {
+        const raw = await readFile(firebaseConfigPath, 'utf8');
+        const parsed = JSON.parse(raw);
+        cachedFirebaseConfig = {
+          projectId: parsed.projectId,
+          appId: parsed.appId,
+          apiKey: parsed.apiKey,
+          authDomain: parsed.authDomain,
+          storageBucket: parsed.storageBucket,
+          messagingSenderId: parsed.messagingSenderId,
+        };
+      }
+      sendJson(res, 200, cachedFirebaseConfig);
+    } catch {
+      sendJson(res, 404, { error: 'Konfigurasi Firebase tidak ditemui.' });
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/drive/status') {
+    sendJson(res, 200, {
+      mode: hasServerDriveEnv ? 'server' : 'oauth',
+      serverConfigured: hasServerDriveEnv,
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && url.pathname === '/api/drive/verify') {
+    await readBody(req, 16_384).catch(() => {});
+    try {
+      await authenticatePortalUser(req, url, false);
+    } catch (error) {
+      sendJson(res, error.status || 401, { error: error.message });
+      return;
+    }
+
+    if (hasServerDriveEnv) {
+      sendJson(res, 200, { ok: true, mode: 'server', folderName: 'Google Drive Sekolah' });
+      return;
+    }
+
+    const accessToken = extractBearerToken(req);
+    if (!accessToken) {
+      sendJson(res, 401, {
+        error: 'Sila sambungkan akaun Google Drive terlebih dahulu.',
+        driveAuthRequired: true,
+      });
+      return;
+    }
+
+    try {
+      const folder = await getOrEnsureDriveFolder(accessToken);
+      sendJson(res, 200, { ok: true, mode: 'oauth', folderId: folder.id, folderName: folder.name });
+    } catch (error) {
+      if (error.driveAuthRequired || error.code === 'drive_auth_required') {
+        driveFolderCache.delete(tokenKey(accessToken));
+        sendJson(res, 401, { error: error.message, driveAuthRequired: true });
+        return;
+      }
+      sendJson(res, error.status || 502, { error: error.message || 'Gagal menyambung ke Google Drive.' });
+    }
+    return;
+  }
+
   const headers = new Headers();
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
@@ -370,8 +594,14 @@ async function handleApi(req, res, url, proto) {
     }
   }
 
+  const { env: reqEnv, getDriveAuthError } = createRequestEnv(req);
   const webRequest = new Request(url, init);
-  const webResponse = await app.fetch(webRequest, services);
+  const webResponse = await app.fetch(webRequest, reqEnv);
+  const driveErr = getDriveAuthError();
+  if (driveErr) {
+    sendJson(res, 401, { error: driveErr, driveAuthRequired: true });
+    return;
+  }
   await writeWebResponse(req, res, url, proto, webResponse);
 }
 

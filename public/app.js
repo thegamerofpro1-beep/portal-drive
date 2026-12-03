@@ -1,9 +1,36 @@
 import {$,esc,I,state,canUpload,isAdmin,size,date,model,query,link,opts,levels,field,select,notice,closeModal,modal,error,api,send,refresh,values,bindForm,button,heading,mark,subjectCards} from './core.js';
+import {initDriveAuth,signInGoogleDrive,signOutGoogleDrive,driveStorageCardHtml,driveAuthHeaders,clearDriveToken} from './drive-auth.js';
 import {uploadPage} from './upload.js';
 import {adminPage,editFile} from './manage.js';
 import {mountResourceViewer} from './viewer.js';
 const main=$('#main');
 const defaultSubjects=['Sejarah','Pendidikan Moral','Pendidikan Islam','Geografi'].map((name,i)=>({id:i+1,name}));
+function syncDriveSlots(){
+ document.querySelectorAll('[data-drive-slot]').forEach(slot=>{
+   slot.innerHTML=driveStorageCardHtml(slot.dataset.driveSlot==='compact');
+ });
+}
+async function downloadResource(href,filename){
+ const res=await fetch(href,{cache:'no-store',headers:driveAuthHeaders()});
+ if(!res.ok){
+   const err=await res.json().catch(()=>({}));
+   if(err.driveAuthRequired){
+     clearDriveToken();
+     modal('Sambungkan Google Drive',`<p>${esc(err.error||'Sila sambungkan akaun Google Drive anda untuk memuat turun fail ini.')}</p><div data-drive-slot="compact">${driveStorageCardHtml(true)}</div>`);
+     return;
+   }
+   throw new Error(err.error||`Muat turun gagal (HTTP ${res.status}).`);
+ }
+ const blob=await res.blob();
+ const url=URL.createObjectURL(blob);
+ const a=document.createElement('a');
+ a.href=url;
+ a.download=filename||'dokumen';
+ document.body.appendChild(a);
+ a.click();
+ a.remove();
+ setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
 function header() {
  const user=state.data?.user;
  const route=location.hash.slice(1).split('?')[0]||(user?'home':'');
@@ -52,7 +79,7 @@ function login() {
  if(selected)openLogin(subjects.find(s=>s.id==selected[1]));
 }
 function forgot(reset=false){modal(reset?'Tetapkan kata laluan baharu':'Lupa kata laluan',reset?`<form id="recovery" class="stack"><p>Masukkan kod yang diberikan oleh pentadbir sekolah.</p>${field('Kod pemulihan','code')}${field('Kata laluan baharu (minimum 12 aksara)','password','','password')}${button('Simpan kata laluan','check')}</form>`:`<form id="recovery" class="stack"><p>Masukkan ID pengguna anda. Pentadbir sekolah akan menyemak permintaan dan menyerahkan kod pemulihan selepas pengesahan identiti.</p>${field('ID pengguna','username')}${button('Hantar permintaan')}<button type="button" class="textbtn" data-reset>Saya sudah mempunyai kod</button></form>`);bindForm('#recovery',async b=>{await send(reset?'/reset':'/forgot',b);modal(reset?'Kata laluan dikemas kini':'Permintaan diterima',reset?'<p>Log masuk menggunakan kata laluan baharu anda.</p>':'<p>Jika akaun wujud, permintaan tersedia untuk semakan pentadbir. Hubungi pentadbir sekolah bagi mendapatkan kod.</p><button class="secondary" data-reset>Masukkan kod pemulihan</button>');});}
-function profile(){const u=state.data.user;modal('Profil saya',`<form id="profile" class="stack"><p>${esc(u.username)} · ${esc(u.role)}</p>${field('Nama paparan','name',u.name)}${field('Kata laluan semasa (untuk menukar kata laluan)','old','','password',false)}${field('Kata laluan baharu (minimum 12 aksara)','password','','password',false)}${button('Simpan profil','check')}</form><hr><button class="secondary" data-logout>${I('log-out',16)} Log keluar</button>`);bindForm('#profile',async b=>{await send('/profile',b);await refresh();closeModal();await render();notice('Profil disimpan.');});}
+function profile(){const u=state.data.user;modal('Profil saya',`<form id="profile" class="stack"><p>${esc(u.username)} · ${esc(u.role)}</p>${field('Nama paparan','name',u.name)}${field('Kata laluan semasa (untuk menukar kata laluan)','old','','password',false)}${field('Kata laluan baharu (minimum 12 aksara)','password','','password',false)}${button('Simpan profil','check')}</form><hr><div data-drive-slot="compact">${driveStorageCardHtml(true)}</div><hr><button class="secondary" data-logout>${I('log-out',16)} Log keluar</button>`);bindForm('#profile',async b=>{await send('/profile',b);await refresh();closeModal();await render();notice('Profil disimpan.');});}
 function search(q=''){return `<form class="search" id="search">${I('search')}<input aria-label="Cari bahan" name="q" placeholder="Cari bahan…" value="${esc(q)}" maxlength="200"><button>Cari</button></form>`;}
 function bindSearch(params={}){bindForm('#search',b=>{location.hash=link('library',{...params,q:b.q,page:1});});}
 const uploadLink=p=>canUpload()?`<a class="primary" href="${link('upload',p)}">${I('upload',17)} Muat Naik Bahan</a>`:'';
@@ -60,7 +87,7 @@ function rows(list,trash=false){if(!list.length)return `<div class="empty">${I('
 async function dashboard(ticket) {
  const d=state.data,recent=await api('/files');
  if(ticket!==state.version)return;
- const storage=isAdmin()?`<aside class="dashboard-tools"><h2>Ruang pentadbir</h2><div class="storage"><div class="tool-title">${I('hard-drive',20)} <b>Penggunaan storan</b></div><div class="space-used">${size(d.used)} <small>/ ${size(d.quota)}</small></div><progress value="${d.used}" max="${d.quota}"></progress><small>${size(Math.max(0,d.quota-d.used))} berbaki</small>${d.used>=d.quota*.8?'<strong>Amaran: storan hampir penuh.</strong>':''}<a href="#admin?tab=accounts">${I('users',18)} Pengurusan Akaun ${I('arrow-right',16)}</a></div></aside>`:'';
+ const storage=isAdmin()?`<aside class="dashboard-tools"><h2>Ruang pentadbir</h2><div class="storage"><div class="tool-title">${I('hard-drive',20)} <b>Penggunaan storan</b></div><div class="space-used">${size(d.used)} <small>/ ${size(d.quota)}</small></div><progress value="${d.used}" max="${d.quota}"></progress><small>${size(Math.max(0,d.quota-d.used))} berbaki</small>${d.used>=d.quota*.8?'<strong>Amaran: storan hampir penuh.</strong>':''}<a href="#admin?tab=accounts">${I('users',18)} Pengurusan Akaun ${I('arrow-right',16)}</a></div><div data-drive-slot>${driveStorageCardHtml()}</div></aside>`:`<aside class="dashboard-tools"><h2>Storan awan</h2><div data-drive-slot>${driveStorageCardHtml()}</div></aside>`;
  main.innerHTML=`<div class="wrap content">
    <section class="dashcover"><div class="dash-intro"><div class="location-label">${I('grid-2x2',15)} Papan Pemuka</div><h1>Selamat datang,<br><em>${esc(d.user.name)}.</em></h1>${search()}</div><div class="dash-art" aria-hidden="true"></div></section>
    <div class="sectionhead"><h2>Koleksi mata pelajaran</h2><span class="sectionline"></span>${uploadLink({})}</div>${subjectCards(d.subjects)}
@@ -72,7 +99,7 @@ async function library(ticket){const p=query(),params=Object.fromEntries(p),d=st
  const browse=(key,item,base)=>`<a class="choice" href="${link('library',{...base,[key]:item.id})}">${I('folder',16)} ${esc(item.name)}</a>`;
  const crumbs=[`<a href="#library">Perpustakaan</a>`];let base={};
  for(const [k,t] of [['subject','subjects'],['year','years'],['category','categories']])if(p.get(k)){base[k]=p.get(k);crumbs.push(`<a href="${link('library',base)}">${esc(model(t,p.get(k)))}</a>`);}
- main.innerHTML=`<div class="wrap content"><div class="crumb">${crumbs.join(' <span>›</span> ')}</div>${heading('Perpustakaan','Cari bahan pengajaran dan pembelajaran.',uploadLink(base))}<section class="library-search">${search(p.get('q'))}<details class="filter-block" ${matchMedia('(min-width: 761px)').matches?'open':''}><summary>${I('list-filter',17)} Penapis dan susunan ${I('chevron-down',15)}</summary><div class="filters" id="filters">${select('Mata pelajaran','subject',d.subjects,p.get('subject'),'Semua mata pelajaran')}${select('Tahun bahan','year',d.years,p.get('year'),'Semua tahun')}${select('Jenis bahan','category',d.categories,p.get('category'),'Semua jenis')}${select('Tingkatan','form',levels,p.get('form'),'Semua tingkatan')}${select('Susunan','sort',[{id:'new',name:'Terkini'},{id:'old',name:'Paling lama'},{id:'az',name:'Tajuk A–Z'}],p.get('sort'))}</div></details></section><div class="choices">${!p.get('subject')?d.subjects.map(x=>browse('subject',x,{})).join(''):!p.get('year')?d.years.map(x=>browse('year',x,{subject:p.get('subject')})).join(''):!p.get('category')?d.categories.map(x=>browse('category',x,base)).join(''):''}</div><div class="sectionhead"><h2>Bahan perpustakaan</h2><span class="sectionline"></span><span>${res.total} bahan</span></div>${rows(res.files)}${pagination(res,params,'library')}</div>`;
+ main.innerHTML=`<div class="wrap content"><div class="crumb">${crumbs.join(' <span>›</span> ')}</div>${heading('Perpustakaan','Cari bahan pengajaran dan pembelajaran.',uploadLink(base))}<div data-drive-slot="compact">${driveStorageCardHtml(true)}</div><section class="library-search">${search(p.get('q'))}<details class="filter-block" ${matchMedia('(min-width: 761px)').matches?'open':''}><summary>${I('list-filter',17)} Penapis dan susunan ${I('chevron-down',15)}</summary><div class="filters" id="filters">${select('Mata pelajaran','subject',d.subjects,p.get('subject'),'Semua mata pelajaran')}${select('Tahun bahan','year',d.years,p.get('year'),'Semua tahun')}${select('Jenis bahan','category',d.categories,p.get('category'),'Semua jenis')}${select('Tingkatan','form',levels,p.get('form'),'Semua tingkatan')}${select('Susunan','sort',[{id:'new',name:'Terkini'},{id:'old',name:'Paling lama'},{id:'az',name:'Tajuk A–Z'}],p.get('sort'))}</div></details></section><div class="choices">${!p.get('subject')?d.subjects.map(x=>browse('subject',x,{})).join(''):!p.get('year')?d.years.map(x=>browse('year',x,{subject:p.get('subject')})).join(''):!p.get('category')?d.categories.map(x=>browse('category',x,base)).join(''):''}</div><div class="sectionhead"><h2>Bahan perpustakaan</h2><span class="sectionline"></span><span>${res.total} bahan</span></div>${rows(res.files)}${pagination(res,params,'library')}</div>`;
  bindSearch(params);$('#filters').onchange=e=>{location.hash=link('library',{...params,[e.target.name]:e.target.value,page:1});};
 }
 export function pagination(r,params,route){return r.total>12?`<div class="pager">${r.page>1?`<a href="${link(route,{...params,page:r.page-1})}">← Sebelumnya</a>`:''} Halaman ${r.page} daripada ${Math.ceil(r.total/12)} ${r.page*12<r.total?`<a href="${link(route,{...params,page:r.page+1})}">Seterusnya →</a>`:''}</div>`:'';}
@@ -82,18 +109,40 @@ export async function render(){const ticket=++state.version;closeModal();header(
  if(route==='library')await library(ticket);else if(route==='upload'&&canUpload())uploadPage();else if(route==='admin'&&isAdmin())await adminPage(ticket);else await dashboard(ticket);
  }catch(e){if(ticket===state.version){main.innerHTML='<div class="wrap content"><p class="error">'+esc(e.message)+'</p><button class="secondary" data-reload>Cuba semula</button></div>';}}}
 document.addEventListener('click',async e=>{const t=e.target.closest('button,a');if(!t)return;try{
+ if(t.tagName==='A'&&t.getAttribute('href')?.startsWith('/api/files/')&&t.getAttribute('href')?.endsWith('/download')){
+   e.preventDefault();
+   await downloadResource(t.getAttribute('href'),t.getAttribute('download'));
+   return;
+ }
+ if(t.hasAttribute('data-google-signin')){
+   t.disabled=true;
+   try{
+     const res=await signInGoogleDrive();
+     notice('Google Drive disambungkan ('+(res.folderName||'Pusat Sumber Sains Sosial')+').');
+   }finally{
+     if(document.contains(t))t.disabled=false;
+   }
+   return;
+ }
+ if(t.hasAttribute('data-google-signout')){
+   await signOutGoogleDrive();
+   notice('Sambungan Google Drive diputuskan.');
+   return;
+ }
  if(t.hasAttribute('data-login'))openLogin();
  if(t.hasAttribute('data-guest-subject')){
    e.preventDefault();
    const selected=(state.brand.subjects||defaultSubjects).find(s=>s.id==t.dataset.guestSubject);
    openLogin(selected);
  }
- if(t.hasAttribute('data-help'))modal('Bantuan portal','<p>Gunakan ID pengguna dan kata laluan yang dibekalkan oleh pentadbir SMK Taman Rinting 2.</p><p>Selepas log masuk, pilih mata pelajaran atau cari bahan melalui tajuk, nama fail atau topik. Pilih tajuk untuk pratonton, atau pilih Muat Turun untuk menyimpan fail.</p><p>Hubungi pentadbir sekolah untuk akaun baharu atau bantuan akses.</p>');
+ if(t.hasAttribute('data-help'))modal('Bantuan portal','<p>Gunakan ID pengguna dan kata laluan yang dibekalkan oleh pentadbir SMK Taman Rinting 2.</p><p>Selepas log masuk, sambungkan akaun Google Drive anda melalui butang "Sign in with Google" untuk memuat naik, melihat pratonton dan memuat turun dokumen.</p><p>Hubungi pentadbir sekolah untuk akaun baharu atau bantuan akses.</p>');
  if(t.hasAttribute('data-eye')){const input=$('#login [name=password]'),show=input.type==='password';input.type=show?'text':'password';t.innerHTML=I(show?'eye-off':'eye',17);t.setAttribute('aria-label',show?'Sembunyikan kata laluan':'Tunjukkan kata laluan');}
  if(t.hasAttribute('data-forgot'))forgot();if(t.hasAttribute('data-reset'))forgot(true);if(t.hasAttribute('data-profile'))profile();
- if(t.hasAttribute('data-logout')){await send('/logout',{});state.data=null;location.hash='';render();}
+ if(t.hasAttribute('data-logout')){await send('/logout',{});await signOutGoogleDrive();state.data=null;location.hash='';render();}
  if(t.dataset.file)await preview(t.dataset.file);if(t.dataset.edit)await editFile(t.dataset.edit);if(t.hasAttribute('data-reload'))render();
  }catch(e){error(e.message);}});
-window.addEventListener('hashchange',()=>{window.scrollTo(0,0);render();});window.addEventListener('portal:refresh',render);
-try{state.brand=await api('/brand');await refresh();}catch(e){if(e.status!==401)notice(e.message);}await render();
+window.addEventListener('hashchange',()=>{window.scrollTo(0,0);render();});
+window.addEventListener('portal:refresh',render);
+window.addEventListener('drive:changed',syncDriveSlots);
+try{await initDriveAuth();state.brand=await api('/brand');await refresh();}catch(e){if(e.status!==401)notice(e.message);}await render();
 export {rows};

@@ -1,3 +1,4 @@
+import {driveAuthHeaders,clearDriveToken} from './drive-auth.js';
 export const $=s=>document.querySelector(s);
 export const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
 export const I=(name,size=20)=>`<svg width="${size}" height="${size}" class="icon" aria-hidden="true"><use href="/icons.svg#${name}"></use></svg>`;
@@ -18,8 +19,34 @@ export function select(label,name,list,value,first=''){return `<label>${label}<s
 export function notice(message){const el=$('#notice');el.textContent=message;el.classList.add('on');clearTimeout(notice.timer);notice.timer=setTimeout(()=>el.classList.remove('on'),4500);}
 export function closeModal(){const m=$('#modal');if(m.open)m.close();m.innerHTML='';}
 export function modal(title,html,wide=false){const m=$('#modal');m.className=wide?'wide':'';m.innerHTML=`<div class="dialoghead"><h2 id="dialog-title">${esc(title)}</h2><button class="iconbtn" data-close aria-label="Tutup">${I('x')}</button></div><div class="dialogbody">${html}<p class="error" id="dialog-error" role="alert"></p></div>`;if(!m.open)m.showModal();m.querySelector('[data-close]').onclick=closeModal;}
+export function confirmAction({title,message,confirmText='Sahkan',cancelText='Batal',danger=false}){
+ return new Promise(resolve=>{
+   let dlg=document.getElementById('confirm-dialog');
+   if(!dlg){dlg=document.createElement('dialog');dlg.id='confirm-dialog';dlg.className='confirm-dialog';document.body.appendChild(dlg);}
+   dlg.innerHTML=`<div class="dialoghead"><h2>${esc(title)}</h2><button type="button" class="iconbtn" data-cancel aria-label="Tutup">${I('x')}</button></div><div class="dialogbody"><p>${esc(message)}</p><div class="actions confirm-actions"><button type="button" class="secondary" data-cancel>${esc(cancelText)}</button><button type="button" class="${danger?'danger':'primary'}" data-confirm>${esc(confirmText)}</button></div></div>`;
+   let settled=false;
+   const finish=ok=>{if(settled)return;settled=true;if(dlg.open)dlg.close();dlg.innerHTML='';resolve(ok);};
+   dlg.querySelectorAll('[data-cancel]').forEach(btn=>btn.onclick=()=>finish(false));
+   dlg.querySelector('[data-confirm]').onclick=()=>finish(true);
+   dlg.addEventListener('cancel',e=>{e.preventDefault();finish(false);},{once:true});
+   dlg.showModal();
+ });
+}
 export function error(msg){const el=$('#modal[open] #dialog-error')||$('#form-error');if(el)el.textContent=msg;else notice(msg);}
-export async function api(path,options={}){const r=await fetch('/api'+path,{cache:'no-store',...options});const text=await r.text();let d;try{d=JSON.parse(text);}catch{throw Object.assign(new Error(r.ok?'Respons pelayan tidak sah.':'Pelayan tidak tersedia ('+r.status+'). Sila cuba semula.'),{status:r.status});}if(!r.ok){if(r.status===401&&state.data){state.data=null;closeModal();location.hash='';window.dispatchEvent(new Event('portal:refresh'));}throw Object.assign(new Error(d.error||'Permintaan gagal.'),{status:r.status});}return d;}
+export async function api(path,options={}){
+ const mergedHeaders=new Headers(options.headers||{});
+ const driveHeaders=driveAuthHeaders();
+ if(driveHeaders.Authorization&&!mergedHeaders.has('Authorization'))mergedHeaders.set('Authorization',driveHeaders.Authorization);
+ const r=await fetch('/api'+path,{cache:'no-store',...options,headers:mergedHeaders});
+ const text=await r.text();let d;
+ try{d=JSON.parse(text);}catch{throw Object.assign(new Error(r.ok?'Respons pelayan tidak sah.':'Pelayan tidak tersedia ('+r.status+'). Sila cuba semula.'),{status:r.status});}
+ if(!r.ok){
+   if(d?.driveAuthRequired){clearDriveToken();throw Object.assign(new Error(d.error||'Sila sambungkan akaun Google Drive.'),{status:r.status,driveAuthRequired:true});}
+   if(r.status===401&&state.data){state.data=null;closeModal();location.hash='';window.dispatchEvent(new Event('portal:refresh'));}
+   throw Object.assign(new Error(d.error||'Permintaan gagal.'),{status:r.status});
+ }
+ return d;
+}
 export const send=(path,data,method='POST')=>api(path,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
 export async function refresh(){state.data=await api('/state');}
 export const values=form=>Object.fromEntries(new FormData(form));
