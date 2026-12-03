@@ -1,0 +1,15 @@
+{
+  "name": "pusat-sumber-sains-sosial",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "drive:connect": "node scripts/connect-drive.mjs"
+  },
+  "dependencies": {
+    "pg": "8.23.1"
+  }
+}

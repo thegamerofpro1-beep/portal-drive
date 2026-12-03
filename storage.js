@@ -1,0 +1,103 @@
+const driveApi = 'https://www.googleapis.com/drive/v3';
+const uploadApi = 'https://www.googleapis.com/upload/drive/v3';
+export const driveScope = 'https://www.googleapis.com/auth/drive.file';
+export const folderMime = 'application/vnd.google-apps.folder';
+
+function validId(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value);
+}
+
+export async function exchangeGoogleToken(parameters, fetcher = fetch) {
+  const response = await fetcher('https://oauth2.googleapis.com/token', {
+    method: 'POST', body: new URLSearchParams(parameters), signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) {
+    throw Object.assign(new Error('Pengesahan Google Drive gagal.'), { code: 'drive_token_' + response.status });
+  }
+  const result = await response.json();
+  if (!result.access_token || !Number.isFinite(result.expires_in)) throw new Error('Respons token Google Drive tidak lengkap.');
+  return result;
+}
+
+export function driveApiClient(env, fetcher = fetch) {
+  const { GOOGLE_DRIVE_CLIENT_ID: client_id, GOOGLE_DRIVE_CLIENT_SECRET: client_secret, GOOGLE_DRIVE_REFRESH_TOKEN: refresh_token } = env;
+  if (!client_id || !client_secret || !refresh_token) throw new Error('Konfigurasi OAuth Google Drive tidak lengkap.');
+  let token, validUntil = 0, refreshing;
+  async function accessToken() {
+    if (token && Date.now() < validUntil) return token;
+    refreshing ??= exchangeGoogleToken({ client_id, client_secret, refresh_token, grant_type: 'refresh_token' }, fetcher)
+      .then(result => {
+        token = result.access_token;
+        validUntil = Date.now() + Math.max(0, result.expires_in - 60) * 1000;
+        return token;
+      }).finally(() => { refreshing = undefined; });
+    return refreshing;
+  }
+
+  return async (path, { upload = false, allowMissing = false, ...options } = {}) => {
+    const request = async () => fetcher((upload ? uploadApi : driveApi) + path, {
+      ...options, headers: { ...options.headers, Authorization: 'Bearer ' + await accessToken() },
+    });
+    let response = await request();
+    if (response.status === 401) {
+      await response.body?.cancel();
+      validUntil = 0;
+      response = await request();
+    }
+    if (allowMissing && response.status === 404) {
+      await response.body?.cancel();
+      return null;
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Object.assign(new Error('Operasi storan Google Drive gagal.'), { code: 'drive_' + response.status });
+    }
+    return response;
+  };
+}
+
+export function googleDriveStorage(env, fetcher = fetch) {
+  const folder = env.GOOGLE_DRIVE_FOLDER_ID;
+  if (!validId(folder)) throw new Error('ID folder Google Drive tidak sah.');
+  const request = driveApiClient(env, fetcher);
+  const filePath = id => {
+    if (!validId(id)) throw new Error('ID fail Google Drive tidak sah.');
+    return '/files/' + encodeURIComponent(id);
+  };
+
+  return {
+    async createId() {
+      const response = await request('/files/generateIds?count=1&space=drive');
+      const { ids } = await response.json();
+      if (!validId(ids?.[0])) throw new Error('Google Drive tidak memberikan ID fail.');
+      return ids[0];
+    },
+    async put(id, body, name) {
+      const boundary = 'portal-' + crypto.randomUUID();
+      const metadata = JSON.stringify({ id, name, parents: [folder] });
+      const multipart = new Blob([
+        '--' + boundary + '\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n',
+        metadata,
+        '\r\n--' + boundary + '\r\nContent-Type: application/octet-stream\r\n\r\n',
+        body,
+        '\r\n--' + boundary + '--\r\n',
+      ]);
+      const response = await request('/files?uploadType=multipart&fields=id', {
+        upload: true, method: 'POST', body: multipart,
+        headers: { 'Content-Type': 'multipart/related; boundary=' + boundary },
+      });
+      const result = await response.json();
+      if (result.id !== id) throw new Error('ID fail Google Drive tidak sepadan.');
+    },
+    async get(id) {
+      const response = await request(filePath(id) + '?alt=media', { allowMissing: true });
+      if (!response) return null;
+      const bytes = response.headers.get('Content-Length');
+      return { body: response.body, size: bytes === null ? undefined : Number(bytes) };
+    },
+    async delete(id) {
+      const response = await request(filePath(id), { method: 'DELETE', allowMissing: true });
+      await response?.body?.cancel();
+    },
+  };
+}
