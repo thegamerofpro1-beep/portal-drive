@@ -68,7 +68,7 @@ const services = {
 };
 
 async function initDatabase() {
-  const conn = process.env.SUPABASE_DATABASE_URL;
+  const conn = process.env.SUPABASE_DATABASE_URL?.trim();
   if (!conn) {
     console.log('[DB] SUPABASE_DATABASE_URL not set — using in-memory database (demo admin: pentadbir / pentadbir1234)');
     return;
