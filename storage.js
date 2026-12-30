@@ -7,6 +7,9 @@ function validId(value) {
   return typeof value === 'string' && /^[A-Za-z0-9_-]+$/.test(value);
 }
 
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const retryableStatus = status => status === 429 || status === 502 || status === 503 || status === 504;
+
 export async function exchangeGoogleToken(parameters, fetcher = fetch) {
   const response = await fetcher('https://oauth2.googleapis.com/token', {
     method: 'POST', body: new URLSearchParams(parameters), signal: AbortSignal.timeout(10000),
@@ -36,12 +39,20 @@ export function driveApiClient(env, fetcher = fetch) {
 
   return async (path, { upload = false, allowMissing = false, ...options } = {}) => {
     const request = async () => fetcher((upload ? uploadApi : driveApi) + path, {
-      ...options, headers: { ...options.headers, Authorization: 'Bearer ' + await accessToken() },
+      ...options,
+      signal: options.signal ?? AbortSignal.timeout(upload ? 60000 : 25000),
+      headers: { ...options.headers, Authorization: 'Bearer ' + await accessToken() },
     });
+    const canRetry = !upload && ['GET', 'DELETE', 'HEAD'].includes((options.method || 'GET').toUpperCase());
     let response = await request();
     if (response.status === 401) {
       await response.body?.cancel();
       validUntil = 0;
+      response = await request();
+    }
+    if (canRetry && retryableStatus(response.status)) {
+      await response.body?.cancel();
+      await sleep(700);
       response = await request();
     }
     if (allowMissing && response.status === 404) {
@@ -185,10 +196,18 @@ export function bearerDriveStorage(accessToken, folderId, fetcher = fetch) {
   };
 
   async function request(path, { upload = false, allowMissing = false, ...options } = {}) {
-    const response = await fetcher((upload ? uploadApi : driveApi) + path, {
+    const canRetry = !upload && ['GET', 'DELETE', 'HEAD'].includes((options.method || 'GET').toUpperCase());
+    const doFetch = () => fetcher((upload ? uploadApi : driveApi) + path, {
       ...options,
+      signal: options.signal ?? AbortSignal.timeout(upload ? 60000 : 25000),
       headers: { ...options.headers, Authorization: 'Bearer ' + accessToken },
     });
+    let response = await doFetch();
+    if (canRetry && retryableStatus(response.status)) {
+      await response.body?.cancel();
+      await sleep(700);
+      response = await doFetch();
+    }
     if (response.status === 401 || response.status === 403) {
       await response.body?.cancel();
       throw Object.assign(new Error('Sesi Google Drive tamat tempoh atau tiada kebenaran. Sila sambung semula dengan Google.'), {
@@ -258,6 +277,8 @@ export function bearerDriveStorage(accessToken, folderId, fetcher = fetch) {
 // In-memory fallback for legacy preview objects (prefixed with mem_)
 export function memoryStorage() {
   const files = new Map();
+  let totalBytes = 0;
+  const maxMemoryBytes = 100 * 1024 * 1024;
   return {
     async createId() {
       return 'mem_' + crypto.randomUUID().replaceAll('-', '');
@@ -266,6 +287,11 @@ export function memoryStorage() {
       const bytes = body instanceof ArrayBuffer
         ? new Uint8Array(body)
         : new Uint8Array(await new Response(body).arrayBuffer());
+      const prev = files.get(id)?.byteLength || 0;
+      if (totalBytes - prev + bytes.byteLength > maxMemoryBytes) {
+        throw Object.assign(new Error('Had storan sementara pelayan telah dicapai.'), { status: 507, code: 'memory_limit' });
+      }
+      totalBytes = totalBytes - prev + bytes.byteLength;
       files.set(id, bytes);
     },
     async get(id) {
@@ -282,7 +308,11 @@ export function memoryStorage() {
       };
     },
     async delete(id) {
-      files.delete(id);
+      const prev = files.get(id);
+      if (prev) {
+        totalBytes = Math.max(0, totalBytes - prev.byteLength);
+        files.delete(id);
+      }
     },
   };
 }

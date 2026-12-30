@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: pusat-pengurusan-digital-star2
+    runtime: node
+    region: singapore
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: SUPABASE_DATABASE_URL
+        sync: false

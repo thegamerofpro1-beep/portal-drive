@@ -59,6 +59,7 @@ export async function initDriveAuth() {
       appInstance = initializeApp(firebaseConfig);
       authInstance = getAuth(appInstance);
       providerInstance = new GoogleAuthProvider();
+      providerInstance.setCustomParameters({ prompt: 'select_account' });
       for (const scope of SCOPES) {
         providerInstance.addScope(scope);
       }
@@ -219,7 +220,7 @@ export function driveStorageCardHtml(compact = false) {
   return `<div class="drive-card${compact ? ' compact' : ''}">
     <div class="drive-card-info">
       <b>Sambungkan Google Drive</b>
-      <small>Log masuk Google untuk menyimpan, memaparkan dan mengurus fail dalam folder <em>Pusat Sumber Sains Sosial</em>.</small>
+      <small>Menyokong akaun Google DELIMa (<em>@moe-dl.edu.my</em>) dan e-mel Gmail biasa untuk menyimpan serta memaparkan fail dalam folder <em>Pusat Sumber Sains Sosial</em>.</small>
     </div>
     <div class="drive-card-actions">
       ${googleSignInButtonHtml('Sign in with Google')}

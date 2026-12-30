@@ -41,6 +41,7 @@ const vendorFiles = {
   '/vendor/mammoth.browser.min.js': resolve(nodeModulesDir, 'mammoth/mammoth.browser.min.js'),
   '/vendor/jszip.min.js': resolve(nodeModulesDir, 'jszip/dist/jszip.min.js'),
   '/vendor/firebase-app.js': resolve(nodeModulesDir, 'firebase/firebase-app.js'),
+  '/vendor/qrcode.mjs': resolve(nodeModulesDir, 'qrcode-generator/dist/qrcode.mjs'),
 };
 
 const vendorDirs = {
@@ -62,16 +63,43 @@ const legacyMemoryStorage = memoryStorage();
 const serverDriveStorage = hasServerDriveEnv ? googleDriveStorage(process.env) : null;
 const driveFolderCache = new Map();
 
+let activePool = null;
+let dbMode = 'memory';
+let dbReconnectPromise = null;
+let lastDbAttemptAt = 0;
+
 const services = {
   DB: memoryDatabase(),
   FILES: serverDriveStorage || legacyMemoryStorage,
 };
 
-async function initDatabase() {
-  const conn = process.env.SUPABASE_DATABASE_URL;
+async function connectPostgresOnce(conn, parsed) {
+  const attempts = parsed.hasBracketedPassword ? [false, true] : [false];
+  let lastError;
+  for (const stripPasswordBrackets of attempts) {
+    const pool = supabasePool(conn, { stripPasswordBrackets });
+    try {
+      await ensureSchema(pool);
+      activePool = pool;
+      dbMode = 'postgres';
+      services.DB = postgresDatabase(pool);
+      console.log('[DB] Connected to PostgreSQL via SUPABASE_DATABASE_URL.');
+      return { connected: true };
+    } catch (error) {
+      lastError = error;
+      await pool.end().catch(() => {});
+      if (error.code !== '28P01') break;
+    }
+  }
+  return { connected: false, error: lastError };
+}
+
+async function initDatabase({ maxRetries = 2 } = {}) {
+  lastDbAttemptAt = Date.now();
+  const conn = process.env.SUPABASE_DATABASE_URL?.trim();
   if (!conn) {
     console.log('[DB] SUPABASE_DATABASE_URL not set — using in-memory database (demo admin: pentadbir / pentadbir1234)');
-    return;
+    return false;
   }
 
   let parsed;
@@ -79,28 +107,33 @@ async function initDatabase() {
     parsed = parseSupabaseConfig(conn);
   } catch (error) {
     console.log(`[DB] Invalid SUPABASE_DATABASE_URL (${error.message}) — using in-memory database (demo admin: pentadbir / pentadbir1234)`);
-    return;
+    return false;
   }
 
-  const attempts = parsed.hasBracketedPassword ? [false, true] : [false];
   let lastError;
-  for (const stripPasswordBrackets of attempts) {
-    const pool = supabasePool(conn, { stripPasswordBrackets });
-    try {
-      await ensureSchema(pool);
-      services.DB = postgresDatabase(pool);
-      console.log('[DB] Connected to PostgreSQL via SUPABASE_DATABASE_URL.');
-      return;
-    } catch (error) {
-      lastError = error;
-      await pool.end().catch(() => {});
-      if (error.code !== '28P01') break;
-    }
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    const result = await connectPostgresOnce(conn, parsed);
+    if (result.connected) return true;
+    lastError = result.error;
+    if (lastError?.code === '28P01' || attempt >= maxRetries) break;
+    await new Promise(resolve => setTimeout(resolve, 1500));
   }
 
   console.log(
     `[DB] Using in-memory database (demo admin: pentadbir / pentadbir1234) because SUPABASE_DATABASE_URL failed (${lastError?.code || lastError?.name || 'error'}).`,
   );
+  return false;
+}
+
+function reconnectIfNeeded() {
+  if (dbMode === 'postgres') return Promise.resolve(true);
+  if (!process.env.SUPABASE_DATABASE_URL?.trim()) return Promise.resolve(false);
+  if (dbReconnectPromise) return dbReconnectPromise;
+  if (Date.now() - lastDbAttemptAt < 15_000) return Promise.resolve(false);
+  dbReconnectPromise = initDatabase({ maxRetries: 1 }).finally(() => {
+    dbReconnectPromise = null;
+  });
+  return dbReconnectPromise;
 }
 
 const dbReady = initDatabase();
@@ -191,13 +224,30 @@ function createRequestEnv(req) {
   };
 }
 
-async function sendFile(filePath, method, res, cacheControl) {
+const htmlCsp = [
+  "default-src 'self'",
+  "script-src 'self' https://apis.google.com https://accounts.google.com https://www.gstatic.com",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob: https://*.googleusercontent.com",
+  "font-src 'self' data:",
+  "connect-src 'self' https://*.googleapis.com https://*.firebaseapp.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://accounts.google.com",
+  "frame-src 'self' https://accounts.google.com https://*.firebaseapp.com",
+  "worker-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+].join('; ');
+
+async function sendFile(filePath, method, res, cacheControl, proto = 'http') {
   const ext = extname(filePath).toLowerCase();
   const contentType = mimeTypes[ext] || 'application/octet-stream';
   const headers = {
     'Content-Type': contentType,
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'same-origin',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    ...(ext === '.html' ? { 'Content-Security-Policy': htmlCsp } : {}),
+    ...(proto === 'https' ? { 'Strict-Transport-Security': 'max-age=31536000; includeSubDomains' } : {}),
     ...(cacheControl ? { 'Cache-Control': cacheControl } : {}),
   };
 
@@ -265,7 +315,7 @@ async function serveVendor(pathname, method, res) {
   return false;
 }
 
-async function serveStatic(pathname, method, res) {
+async function serveStatic(pathname, method, res, proto = 'http') {
   if (pathname.startsWith('/vendor/') && await serveVendor(pathname, method, res)) {
     return;
   }
@@ -294,18 +344,23 @@ async function serveStatic(pathname, method, res) {
     return;
   }
 
-  await sendFile(filePath, method, res);
+  await sendFile(filePath, method, res, undefined, proto);
 }
 
-const maxBodyBytes = 6 * 1024 * 1024;
+const maxBodyBytes = 27 * 1024 * 1024;
 const maxChunkBytes = 1024 * 1024;
 const uploadSessions = new Map();
 
 function pruneUploadSessions() {
-  const cutoff = Date.now() - 10 * 60 * 1000;
+  const cutoff = Date.now() - 5 * 60 * 1000;
   for (const [key, session] of uploadSessions.entries()) {
     if (session.created < cutoff) uploadSessions.delete(key);
   }
+}
+
+function getClientIp(req) {
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return xff || req.socket?.remoteAddress || 'local';
 }
 
 async function readBody(req, limit = maxBodyBytes) {
@@ -327,13 +382,25 @@ function sendJson(res, status, data) {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'same-origin',
     'Content-Length': String(payload.byteLength),
   }).end(payload);
 }
 
 async function authenticatePortalUser(req, url, requirePublisher = false) {
   const origin = req.headers.origin;
-  if (req.method !== 'GET' && ((origin && origin !== url.origin) || req.headers['sec-fetch-site'] === 'cross-site')) {
+  const referer = req.headers.referer;
+  let refererOrigin = null;
+  if (!origin && referer) {
+    try { refererOrigin = new URL(String(referer)).origin; } catch { refererOrigin = 'invalid'; }
+  }
+  if (
+    req.method !== 'GET' &&
+    req.method !== 'HEAD' &&
+    ((origin && origin !== url.origin) ||
+      (refererOrigin && refererOrigin !== url.origin) ||
+      req.headers['sec-fetch-site'] === 'cross-site')
+  ) {
     throw Object.assign(new Error('Asal permintaan tidak dibenarkan.'), { status: 403 });
   }
   const cookie = req.headers.cookie || '';
@@ -347,7 +414,7 @@ async function authenticatePortalUser(req, url, requirePublisher = false) {
     throw Object.assign(new Error(err.error || 'Sila log masuk untuk meneruskan.'), { status: stateRes.status });
   }
   const data = await stateRes.json();
-  if (requirePublisher && !['Pentadbir', 'GKMP'].includes(data.user?.role)) {
+  if (requirePublisher && !['Pentadbir', 'GKMP', 'Guru'].includes(data.user?.role)) {
     throw Object.assign(new Error('Akaun ini mempunyai akses baca sahaja.'), { status: 403 });
   }
   return data.user;
@@ -379,7 +446,9 @@ async function handleChunkedUpload(req, res, url, proto) {
       });
       return;
     }
-    if (uploadSessions.size >= 32) {
+    let userSessions = 0;
+    for (const s of uploadSessions.values()) if (s.userId === user.id) userSessions++;
+    if (uploadSessions.size >= 32 || userSessions >= 6) {
       sendJson(res, 429, { error: 'Terlalu banyak muat naik serentak. Cuba sebentar lagi.' });
       return;
     }
@@ -439,13 +508,16 @@ async function handleChunkedUpload(req, res, url, proto) {
   for (const key of ['title', 'subject', 'year', 'category', 'form', 'topic', 'description', 'confirm']) {
     if (meta[key] !== undefined && meta[key] !== null) fd.set(key, String(meta[key]));
   }
-  fd.set('file', new File([fileBuffer], String(meta.filename || 'dokumen')));
+  const safeUploadName = String(meta.filename || 'dokumen').replace(/[\x00-\x1f\x7f]/g, '').split(/[\\/]/).pop() || 'dokumen';
+  fd.set('file', new File([fileBuffer], safeUploadName));
 
   const headers = new Headers();
   if (req.headers.cookie) headers.set('Cookie', String(req.headers.cookie));
   if (req.headers.origin) headers.set('Origin', String(req.headers.origin));
+  if (req.headers.referer) headers.set('Referer', String(req.headers.referer));
   if (req.headers['sec-fetch-site']) headers.set('Sec-Fetch-Site', String(req.headers['sec-fetch-site']));
   if (req.headers.authorization) headers.set('Authorization', String(req.headers.authorization));
+  headers.set('x-portal-client-ip', getClientIp(req));
 
   const { env: reqEnv, getDriveAuthError } = createRequestEnv(req);
   const webRequest = new Request(new URL('/api/files', url), { method: 'POST', headers, body: fd });
@@ -502,6 +574,21 @@ async function writeWebResponse(req, res, url, proto, webResponse) {
 
 async function handleApi(req, res, url, proto) {
   await dbReady;
+  if (dbMode === 'memory' && process.env.SUPABASE_DATABASE_URL?.trim()) {
+    await reconnectIfNeeded();
+  }
+
+  if (req.method === 'GET' && url.pathname === '/api/health') {
+    try {
+      if (activePool) {
+        await activePool.query('SELECT 1');
+      }
+      sendJson(res, 200, { ok: true, db: dbMode, drive: hasServerDriveEnv ? 'server' : 'oauth' });
+    } catch {
+      sendJson(res, 503, { ok: false, db: dbMode });
+    }
+    return;
+  }
 
   if (req.method === 'GET' && url.pathname === '/api/firebase-config') {
     try {
@@ -573,13 +660,20 @@ async function handleApi(req, res, url, proto) {
   for (const [key, value] of Object.entries(req.headers)) {
     if (value === undefined) continue;
     const lower = key.toLowerCase();
-    if (lower === 'connection' || lower === 'keep-alive' || lower === 'transfer-encoding') continue;
+    if (
+      lower === 'connection' ||
+      lower === 'keep-alive' ||
+      lower === 'transfer-encoding' ||
+      lower === 'x-vercel-forwarded-for' ||
+      lower === 'x-portal-client-ip'
+    ) continue;
     if (Array.isArray(value)) {
       for (const item of value) headers.append(key, item);
     } else {
       headers.set(key, value);
     }
   }
+  headers.set('x-portal-client-ip', getClientIp(req));
 
   const init = { method: req.method, headers };
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -608,9 +702,10 @@ async function handleApi(req, res, url, proto) {
 const server = createServer(async (req, res) => {
   try {
     const originHint = String(req.headers.origin || req.headers.referer || '');
-    const proto = String(
+    const rawProto = String(
       req.headers['x-forwarded-proto'] || (originHint.startsWith('https://') ? 'https' : 'http'),
-    ).split(',')[0].trim();
+    ).split(',')[0].trim().toLowerCase();
+    const proto = rawProto === 'https' ? 'https' : 'http';
 
     let reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${port}`).split(',')[0].trim();
     if (
@@ -623,7 +718,18 @@ const server = createServer(async (req, res) => {
       } catch {}
     }
 
-    const url = new URL(req.url || '/', `${proto}://${reqHost}`);
+    if (!/^[A-Za-z0-9.\-:\[\]]+$/.test(reqHost)) {
+      sendJson(res, 400, { error: 'Permintaan tidak sah.' });
+      return;
+    }
+
+    let url;
+    try {
+      url = new URL(req.url || '/', `${proto}://${reqHost}`);
+    } catch {
+      sendJson(res, 400, { error: 'URL permintaan tidak sah.' });
+      return;
+    }
 
     if (url.pathname.startsWith('/api/upload-chunks/')) {
       await handleChunkedUpload(req, res, url, proto);
@@ -640,16 +746,34 @@ const server = createServer(async (req, res) => {
       return;
     }
 
-    await serveStatic(url.pathname, req.method, res);
+    await serveStatic(url.pathname, req.method, res, proto);
   } catch (error) {
     console.error('Server error:', error);
     if (!res.headersSent) {
-      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', 'X-Content-Type-Options': 'nosniff' });
     }
     res.end(JSON.stringify({ error: 'Ralat pelayan.' }));
   }
 });
 
+server.requestTimeout = 180_000;
+server.headersTimeout = 30_000;
+server.keepAliveTimeout = 10_000;
+
 server.listen(port, host, () => {
   console.log(`Pusat Sumber Digital listening on http://${host}:${port}`);
 });
+
+let shuttingDown = false;
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Server] Received ${signal}, shutting down cleanly…`);
+  server.close(async () => {
+    if (activePool) await activePool.end().catch(() => {});
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

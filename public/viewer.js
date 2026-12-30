@@ -68,8 +68,11 @@ async function renderPdf(container, buffer, dialog, cleanups) {
     pdf.destroy().catch(() => {});
   });
 
+  const PAGE_BATCH = 15;
   let zoom = 1;
   let renderSeq = 0;
+  let targetLimit = Math.min(pdf.numPages, PAGE_BATCH);
+  let renderedUpTo = 0;
 
   container.innerHTML = '';
   const bar = document.createElement('div');
@@ -109,14 +112,27 @@ async function renderPdf(container, buffer, dialog, cleanups) {
   stage.className = 'viewer-stage viewer-pages';
   container.append(bar, stage);
 
-  async function drawAll() {
-    const seq = ++renderSeq;
-    zoomLabel.textContent = Math.round(zoom * 100) + '%';
-    stage.innerHTML = '';
+  function updateMoreFooter(seq) {
+    stage.querySelector('.viewer-more')?.remove();
+    if (destroyed || seq !== renderSeq || renderedUpTo >= pdf.numPages) return;
+    const remaining = pdf.numPages - renderedUpTo;
+    const nextBatch = Math.min(PAGE_BATCH, remaining);
+    const footer = document.createElement('div');
+    footer.className = 'viewer-more';
+    footer.innerHTML = `<small class="num">Memaparkan halaman 1–${renderedUpTo} daripada ${pdf.numPages}</small><button type="button" class="secondary compact-btn">Muatkan ${nextBatch} halaman seterusnya</button>`;
+    footer.querySelector('button').onclick = () => {
+      targetLimit = Math.min(pdf.numPages, targetLimit + PAGE_BATCH);
+      drawRange(renderedUpTo + 1, targetLimit, seq);
+    };
+    stage.appendChild(footer);
+  }
+
+  async function drawRange(startPage, endPage, seq) {
+    stage.querySelector('.viewer-more')?.remove();
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const availableWidth = Math.max(260, stage.clientWidth - 28);
 
-    for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+    for (let pageNum = startPage; pageNum <= endPage; pageNum++) {
       if (destroyed || seq !== renderSeq) return;
       const page = await pdf.getPage(pageNum);
       if (destroyed || seq !== renderSeq) return;
@@ -146,7 +162,17 @@ async function renderPdf(container, buffer, dialog, cleanups) {
         viewport,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
       }).promise;
+      renderedUpTo = pageNum;
     }
+    updateMoreFooter(seq);
+  }
+
+  async function drawAll() {
+    const seq = ++renderSeq;
+    renderedUpTo = 0;
+    zoomLabel.textContent = Math.round(zoom * 100) + '%';
+    stage.innerHTML = '';
+    await drawRange(1, targetLimit, seq);
   }
 
   zoomOut.onclick = () => {
@@ -287,8 +313,10 @@ async function renderXlsx(container, buffer, dialog) {
         } else {
           val = cell.getElementsByTagName('v')[0]?.textContent ?? '';
         }
-        rowValues[colIdx] = val;
-        if (colIdx + 1 > maxCol) maxCol = colIdx + 1;
+        if (colIdx >= 0 && colIdx < 40) {
+          rowValues[colIdx] = val;
+          if (colIdx + 1 > maxCol) maxCol = colIdx + 1;
+        }
       }
       rows.push(rowValues);
     }
@@ -358,9 +386,11 @@ async function renderPptx(container, buffer, dialog, cleanups) {
   const zip = await JSZip.loadAsync(buffer);
   const parser = new DOMParser();
 
-  const slidePaths = Object.keys(zip.files)
+  const allSlidePaths = Object.keys(zip.files)
     .filter(k => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
     .sort((a, b) => Number(a.match(/slide(\d+)\.xml/i)[1]) - Number(b.match(/slide(\d+)\.xml/i)[1]));
+  const slidePaths = allSlidePaths.slice(0, 100);
+  const slidesTruncated = allSlidePaths.length > slidePaths.length;
 
   const slides = [];
   for (const slidePath of slidePaths) {
@@ -420,11 +450,71 @@ async function renderPptx(container, buffer, dialog, cleanups) {
       const imgHtml = s.images.length
         ? '<div class="viewer-slide-media">' + s.images.map(src => `<img src="${esc(src)}" alt="Imej slaid ${s.number}">`).join('') + '</div>'
         : '';
-      return `<article class="viewer-slide"><div class="viewer-slide-num">Slaid ${s.number} / ${slides.length}</div>${heading ? `<h3>${esc(heading)}</h3>` : ''}${bodyHtml}${imgHtml}${!heading && !imgHtml ? '<p class="viewer-empty">Slaid tanpa teks.</p>' : ''}</article>`;
-    }).join('');
+      return `<article class="viewer-slide"><div class="viewer-slide-num">Slaid ${s.number} / ${allSlidePaths.length}</div>${heading ? `<h3>${esc(heading)}</h3>` : ''}${bodyHtml}${imgHtml}${!heading && !imgHtml ? '<p class="viewer-empty">Slaid tanpa teks.</p>' : ''}</article>`;
+    }).join('') + (slidesTruncated ? '<p class="viewer-note">Memaparkan 100 slaid pertama. Muat turun fail untuk melihat keseluruhan persembahan.</p>' : '');
   }
 
   container.append(bar, stage);
+}
+
+function renderImage(container, buffer, ext, dialog, cleanups) {
+  const mimeType = ext === 'png' ? 'image/png' : 'image/jpeg';
+  const blob = new Blob([buffer], { type: mimeType });
+  const imgUrl = URL.createObjectURL(blob);
+  cleanups.push(() => URL.revokeObjectURL(imgUrl));
+
+  let zoom = 1;
+  container.innerHTML = '';
+  const bar = document.createElement('div');
+  bar.className = 'viewer-bar';
+  const info = document.createElement('span');
+  info.className = 'viewer-meta';
+  info.textContent = `Imej (${ext.toUpperCase()})`;
+
+  const controls = document.createElement('div');
+  controls.className = 'viewer-controls';
+  const zoomOut = document.createElement('button');
+  zoomOut.type = 'button';
+  zoomOut.className = 'viewer-btn';
+  zoomOut.textContent = '−';
+  zoomOut.setAttribute('aria-label', 'Kecilkan');
+
+  const zoomLabel = document.createElement('span');
+  zoomLabel.className = 'viewer-zoom';
+  zoomLabel.textContent = '100%';
+
+  const zoomIn = document.createElement('button');
+  zoomIn.type = 'button';
+  zoomIn.className = 'viewer-btn';
+  zoomIn.textContent = '+';
+  zoomIn.setAttribute('aria-label', 'Besarkan');
+
+  const zoomReset = document.createElement('button');
+  zoomReset.type = 'button';
+  zoomReset.className = 'viewer-btn';
+  zoomReset.textContent = 'Muat lebar';
+
+  controls.append(zoomOut, zoomLabel, zoomIn, zoomReset);
+  attachFullscreenToggle(controls, dialog);
+  bar.append(info, controls);
+
+  const stage = document.createElement('div');
+  stage.className = 'viewer-stage viewer-image-stage';
+  const img = document.createElement('img');
+  img.src = imgUrl;
+  img.alt = 'Pratonton imej';
+  img.className = 'viewer-img';
+  stage.appendChild(img);
+  container.append(bar, stage);
+
+  const applyZoom = () => {
+    zoomLabel.textContent = Math.round(zoom * 100) + '%';
+    img.style.width = zoom === 1 ? '' : Math.round(zoom * 100) + '%';
+    img.style.maxWidth = zoom === 1 ? '100%' : 'none';
+  };
+  zoomOut.onclick = () => { zoom = Math.max(0.4, Number((zoom - 0.2).toFixed(2))); applyZoom(); };
+  zoomIn.onclick = () => { zoom = Math.min(3, Number((zoom + 0.2).toFixed(2))); applyZoom(); };
+  zoomReset.onclick = () => { zoom = 1; applyZoom(); };
 }
 
 export async function mountResourceViewer(container, file, dialog) {
@@ -474,6 +564,8 @@ export async function mountResourceViewer(container, file, dialog) {
 
       if (file.ext === 'pdf') {
         await renderPdf(container, buffer, dialog, cleanups);
+      } else if (['png', 'jpg', 'jpeg'].includes(file.ext)) {
+        renderImage(container, buffer, file.ext, dialog, cleanups);
       } else if (file.ext === 'docx') {
         await renderDocx(container, buffer, dialog);
       } else if (file.ext === 'xlsx') {
@@ -485,7 +577,12 @@ export async function mountResourceViewer(container, file, dialog) {
       }
     } catch (error) {
       if (document.contains(container)) {
-        container.innerHTML = `<p class="error">${esc(error.message || 'Gagal memaparkan dokumen.')}</p>`;
+        const raw = String(error?.message || '');
+        const isKnownMalay = /Gagal|Sila|Google Drive|HTTP|Sambungan/i.test(raw);
+        const msg = isKnownMalay
+          ? raw
+          : 'Pratonton dokumen tidak dapat dibuka (fail mungkin dilindungi kata laluan atau format tidak serasi). Sila gunakan butang Muat Turun di atas.';
+        container.innerHTML = `<p class="viewer-empty">${esc(msg)}</p>`;
       }
     }
   }
